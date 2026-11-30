@@ -2,6 +2,8 @@
 
 Pal is a voice-first Discord friend built for Fly.io Hacksgiving. The bot and its persistent memory live on a Fly Sprite, and a scoped OpenRouter Sprites connector powers speech recognition, dialogue, web lookup, and voice synthesis.
 
+[Watch the 19-second demo](demo/discord-pal-demo.mp4). Two scripted prompts go through Pal’s live Sprite pipeline to demonstrate spoken replies and recall.
+
 ## Discord voice friend
 
 Pal joins a regular voice channel on request and talks back over Discord. By default, Scribe transcribes the turn, Llama 3.3 70B writes the reply, and Fish Audio Drama 3 streams the speech through the OpenRouter connector using the Adrian voice. Set `PAL_DISCORD_FISH_VOICE` to another Fish Audio voice ID, or `PAL_DISCORD_REPLY_MODEL` to try another writer. Group calls transcribe each opted-in speaker separately before Pal decides when to answer. Set `PAL_VOICE_MODE=direct` to stream GPT Audio Mini replies, or `PAL_VOICE_MODE=cascade` for Claude Haiku and ElevenLabs. The voice service runs on the Sprite with its own persisted memory.
