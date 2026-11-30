@@ -122,14 +122,15 @@ export function playOnDiscord(player, body, signal, onStart, format) {
   });
 }
 
-export function listenInChannel(connection, { provider, memory, isGroup, isPerson = () => false, ownerId, onLeave, character, voiceOptions, onMetrics, onError }) {
-  const player = createAudioPlayer();
+export function listenInChannel(connection, { provider, memory, isGroup, isPerson = () => false, ownerId, onLeave, character, voiceOptions, onMetrics, onDiagnostic = () => {}, onError }) {
+  // Allow brief gaps in streamed speech without dropping the audio resource.
+  const player = createAudioPlayer({ behaviors: { maxMissedFrames: 35 } });
   // The per-turn listener handles playback failures. Retain a listener for
   // late errors from a resource that was stopped by an interruption.
   player.on('error', () => {});
   const subscription = connection.subscribe(player);
   const dialogue = new FriendConversation({
-    provider, memory, isGroup, ownerId, onLeave, character, voiceOptions, onMetrics, onError,
+    provider, memory, isGroup, ownerId, onLeave, character, voiceOptions, onMetrics, onDiagnostic, onError,
     play: (audio, signal, started, format) => playOnDiscord(player, audio, signal, started, format)
   });
   const allowed = new Map();
@@ -138,15 +139,22 @@ export function listenInChannel(connection, { provider, memory, isGroup, isPerso
   let pending = [];
   let flushTimer;
   let closed = false;
+  let groupReplyRunning = false;
 
   function scheduleReply() {
     clearTimeout(flushTimer);
-    if (closed || captures.size || otherSpeakers.size || !pending.length) return;
+    if (closed || groupReplyRunning || captures.size || otherSpeakers.size || !pending.length) return;
     // A brief grace period collects people who finish talking together.
     flushTimer = setTimeout(() => {
       const clips = pending.sort((a, b) => a.began - b.began);
       pending = [];
-      void dialogue.reply(clips);
+      if (isGroup() || clips.some(clip => clip.group)) {
+        groupReplyRunning = true;
+        void dialogue.reply(clips).finally(() => {
+          groupReplyRunning = false;
+          scheduleReply();
+        });
+      } else void dialogue.reply(clips);
     }, isGroup() ? 90 : 15);
   }
 
@@ -158,7 +166,6 @@ export function listenInChannel(connection, { provider, memory, isGroup, isPerso
         // subscribe to or decode audio from a person who hasn't opted in.
         clearTimeout(flushTimer);
         otherSpeakers.add(id);
-        dialogue.interrupt();
       }
       return;
     }
@@ -169,40 +176,53 @@ export function listenInChannel(connection, { provider, memory, isGroup, isPerso
     const decoder = new OpusScript(48000, 2, OpusScript.Application.VOIP);
     const chunks = [];
     const capture = { name: allowed.get(id), began: performance.now(), group };
-    let samples = 0, voicedSamples = 0, lastVoiceAt, interrupted = false;
-    const finish = (discard = false) => {
+    let samples = 0, voicedSamples = 0, droppedPackets = 0, lastVoiceAt, interrupted = false;
+    const finish = failure => {
       if (captures.get(id) !== capture) return;
       captures.delete(id);
       input.destroy();
       decoder.delete();
-      if (!discard && allowed.has(id) && voicedSamples >= sampleRate * .14 && pending.length < 8) {
-        pending.push({ id, name: capture.name, began: capture.began, lastVoiceAt, group: capture.group || isGroup(), audio: wav16k(chunks) });
+      if (failure !== 'cancelled' && allowed.has(id)) {
+        const tooShort = voicedSamples < sampleRate * .14;
+        const outcome = failure || (tooShort ? (droppedPackets ? 'decode-error' : 'too-short') : pending.length >= 8 ? 'queue-full' : 'queued');
+        const groupTurn = capture.group || isGroup();
+        onDiagnostic('capture', outcome, {
+          group: groupTurn, voicedMs: Math.round(voicedSamples * 1000 / sampleRate), droppedPackets, waitingForOthers: otherSpeakers.size > 0
+        });
+        if (outcome === 'queued') {
+          pending.push({ id, name: capture.name, began: capture.began, lastVoiceAt, group: groupTurn, audio: wav16k(chunks) });
+        }
       }
       scheduleReply();
     };
-    capture.cancel = () => finish(true);
+    capture.cancel = () => finish('cancelled');
     captures.set(id, capture);
     input.on('data', packet => {
+      let pcm;
       try {
-        const { output, voiced } = mono16k(Buffer.from(decoder.decode(packet)));
-        chunks.push(output);
-        samples += output.length / 2;
-        if (voiced) {
-          voicedSamples += output.length / 2;
-          lastVoiceAt = performance.now();
-        }
-        if (!interrupted && voicedSamples >= sampleRate * .08) {
-          interrupted = true;
-          dialogue.interrupt();
-        }
-        if (samples >= maxSamples) finish();
+        pcm = decoder.decode(packet);
       } catch {
-        finish(true);
+        // A corrupt Opus packet can be followed by good packets in the same turn.
+        droppedPackets++;
+        if (performance.now() - capture.began >= maxSamples * 1000 / sampleRate) finish();
+        return;
       }
+      const { output, voiced } = mono16k(pcm);
+      chunks.push(output);
+      samples += output.length / 2;
+      if (voiced) {
+        voicedSamples += output.length / 2;
+        lastVoiceAt = performance.now();
+      }
+      if (!interrupted && !group && !isGroup() && voicedSamples >= sampleRate * .08) {
+        interrupted = true;
+        dialogue.interrupt();
+      }
+      if (samples >= maxSamples) finish();
     });
     input.once('end', () => finish());
     input.once('close', () => finish());
-    input.once('error', () => finish(true));
+    input.once('error', () => finish('stream-error'));
   }
   const end = id => { if (otherSpeakers.delete(id)) scheduleReply(); };
   connection.receiver.speaking.on('start', start);
@@ -210,6 +230,10 @@ export function listenInChannel(connection, { provider, memory, isGroup, isPerso
 
   return {
     allow(id, name) { allowed.set(id, name.slice(0, 60)); },
+    sourcesFor(id) { return allowed.has(id) ? dialogue.sourcesFor(id) : []; },
+    get voice() { return dialogue.fishVoice; },
+    interrupt: () => dialogue.interrupt(),
+    selectVoice: (voice, signal) => dialogue.selectVoice(voice, signal),
     revoke(id) {
       allowed.delete(id);
       otherSpeakers.delete(id);

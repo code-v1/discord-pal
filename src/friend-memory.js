@@ -61,6 +61,16 @@ export async function openFriendMemory(file) {
       state.style = clean(text, 220);
       return save();
     },
+    get dialogueMode() { return state.dialogueMode === 'unhinged' ? 'unhinged' : 'normal'; },
+    setDialogueMode(mode) {
+      state.dialogueMode = mode;
+      return save();
+    },
+    get voice() { return state.voice || null; },
+    setVoice(voice) {
+      state.voice = voice ? { id: voice.id, name: voice.name } : null;
+      return save();
+    },
     clear() {
       revision++;
       state = empty();
