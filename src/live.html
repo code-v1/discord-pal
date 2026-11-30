@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Discord Pal · OBS trial</title>
+<style>
+body{margin:0;background:#111715;color:#edf1e8;font:16px system-ui,sans-serif}main{max-width:1040px;margin:48px auto;padding:0 24px}h1{font-size:32px;margin-bottom:8px}p{color:#b6c3b9;line-height:1.5}button,select{font:inherit;padding:12px 16px;border-radius:8px;border:1px solid #47574c;background:#25332a;color:#edf1e8}button{cursor:pointer}button:disabled{opacity:.45}button.primary{background:#c9eea5;color:#172013}section{display:flex;gap:12px;flex-wrap:wrap;margin:24px 0}video{width:100%;background:#050807;border-radius:10px;max-height:520px}#status{color:#c9eea5}#lines{padding:0;list-style:none}li{padding:14px 0;border-bottom:1px solid #354137}small{color:#b6c3b9}#error{color:#ffb4a4}
+</style>
+<style>
+#talk-form{display:flex;gap:8px;flex-wrap:wrap}#message{flex:1;min-width:12em;font:inherit;color:#edf1e8;background:#17211b;border:1px solid #47574c;border-radius:8px;padding:10px 12px}#talk-status:empty{display:none}
+</style>
+<main><h1>Pal watches your game</h1><p>Start OBS Virtual Camera with your game source selected. Connect it here, then start a five-minute live reaction trial. Pal speaks through this page.</p>
+<section><button id="find">Find OBS camera</button><select id="devices" aria-label="OBS camera"><option value="">Choose OBS Virtual Camera</option></select><button id="connect">Connect preview</button></section>
+<video id="preview" autoplay muted playsinline></video>
+<section><label>Your team <select id="team"><option value="">Unknown</option><option value="blue">Blue</option><option value="red">Red</option><option value="green">Green</option></select></label></section>
+<section><label>Vision <select id="vision"><option value="sprite">Sprite only</option><option value="compact">Gemini + Sprite HUD</option><option value="legacy">Original Gemini comparison</option></select></label></section>
+<section><button id="start" class="primary" disabled>Start watching</button><button id="stop" disabled>Stop</button></section>
+<form id="talk-form" aria-label="Talk to Pal"><button id="talk" type="button" disabled>Talk to Pal</button>
+<input id="message" type="text" maxlength="600" placeholder="Or type a message" aria-label="Message for Pal" disabled>
+<button id="send" type="submit" disabled>Send</button></form>
+<p id="talk-status" role="status"></p>
+<p id="status" role="status">Camera disconnected</p><p id="context"></p><p id="local"></p><small id="timings"></small><p id="error" role="alert"></p><small>Five-minute trial. Speech requests use OpenRouter credit. Gemini runs only in comparison modes.</small>
+<ul id="lines" aria-label="Pal reactions"></ul>
+<details id="history"><summary>Decision history</summary>
+<section><label>Trial <select id="trial"></select></label><button id="refresh-history">Refresh</button><button id="export-history" disabled>Download JSON</button></section>
+<p id="history-status" role="status"></p><ol id="history-frames"></ol></details></main>
+<script type="module">
+const $ = id => document.getElementById(id);
+const trialDurationMs = 5 * 60 * 1000;
+let stream, watching = false, generation = 0, audioContext, playing, started, timer, trialAbort;
+let microphone, recording, recordingTimer, talkPending = false;
+let historyData = [];
+function error(e) { $('error').textContent = e.message; }
+function describe(value) { return value?.replaceAll('-', ' ') || ''; }
+function seconds(ms) { return `${(ms / 1000).toFixed(1)}s`; }
+function renderHistory() {
+  const trial = historyData.find(item => item.id === $('trial').value);
+  $('export-history').disabled = !trial;
+  $('history-frames').replaceChildren();
+  if (!trial) return;
+  $('history-status').textContent = [trial.hudReads !== undefined && `${trial.hudReads} Sprite HUD checks`, `${trial.frames.length} decision records`, trial.lastLifeState, trial.lastHotZoneMeters != null && `Last Hot Zone read ${trial.lastHotZoneMeters} m`, describe(trial.endReason) || 'in progress'].filter(Boolean).join(' · ');
+  for (const frame of trial.frames) {
+    const item = document.createElement('li');
+    const title = document.createElement('strong');
+    title.textContent = `Frame ${frame.number} · ${describe(frame.mode)} · ${describe(frame.outcome)}`;
+    const details = document.createElement('div');
+    const timings = Object.entries(frame.timings).map(([stage, ms]) => `${stage.replace('Ms', '')} ${seconds(ms)}`);
+    details.textContent = [frame.candidate, frame.observation?.evidence, frame.decision?.source === 'confirmed-hud' ? 'Confirmed HUD cue' : frame.decision?.choice && `Jev: ${frame.decision.choice}`, ...timings, describe(frame.delivery), frame.browserAgeMs !== undefined && `${seconds(frame.browserAgeMs)} to playback check`, frame.text, frame.error].filter(Boolean).join(' · ');
+    item.append(title, details);
+    $('history-frames').append(item);
+  }
+}
+async function loadHistory() {
+  try {
+    const response = await fetch('/history');
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'History is unavailable.');
+    const selected = $('trial').value;
+    historyData = data.trials;
+    $('trial').replaceChildren(...historyData.map(trial => new Option(new Date(trial.startedAt).toLocaleString(), trial.id)));
+    if (historyData.some(trial => trial.id === selected)) $('trial').value = selected;
+    $('history-status').textContent = 'No trials recorded yet.';
+    renderHistory();
+    if (data.writeError) $('history-status').textContent += ` · ${data.writeError}`;
+  } catch (e) { $('history-status').textContent = e.message; }
+}
+$('history').ontoggle = () => { if ($('history').open) void loadHistory(); };
+$('trial').onchange = renderHistory;
+$('refresh-history').onclick = () => loadHistory();
+$('export-history').onclick = () => {
+  const trial = historyData.find(item => item.id === $('trial').value);
+  if (!trial) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(trial, null, 2)], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `pal-trial-${trial.id}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+async function find() {
+  $('error').textContent = '';
+  const permission = await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+  permission.getTracks().forEach(track=>track.stop());
+  const cameras = (await navigator.mediaDevices.enumerateDevices()).filter(device=>device.kind==='videoinput' && /OBS.*(?:Virtual|Camera)/i.test(device.label));
+  $('devices').replaceChildren(...cameras.map(device=>new Option(device.label,device.deviceId)));
+  if (!cameras.length) throw new Error('OBS Virtual Camera was not found. Start it in OBS, then find the camera again.');
+}
+$('find').onclick = () => find().catch(error);
+$('connect').onclick = async () => {
+  try {
+    if (!$('devices').value) throw new Error('Find and select OBS Virtual Camera first.');
+    await stop();
+    stream = await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:$('devices').value},width:{ideal:1920},height:{ideal:1080}},audio:false});
+    $('preview').srcObject=stream;
+    stream.getVideoTracks()[0].onended=()=>stop('Camera stopped', 'capture-ended');
+    await $('preview').play();
+    $('start').disabled=false;
+    $('status').textContent='Preview connected. Check that the game and HUD are visible.';
+  } catch(e) { error(e); }
+};
+async function stop(reason = 'Stopped', code = 'manual') {
+  watching=false; generation++; clearTimeout(timer);
+  trialAbort?.abort();
+  clearTimeout(recordingTimer);
+  if (recording?.state === 'recording') recording.stop();
+  microphone?.getTracks().forEach(track=>track.stop());
+  microphone=recording=null;
+  talkPending=false;
+  setTalkControls();
+  $('talk-status').textContent='';
+  if (playing) { try { playing.stop(); } catch {} playing=null; }
+  if (stream) { stream.getTracks().forEach(track=>track.stop()); stream=null; }
+  $('preview').srcObject=null;
+  $('start').disabled=true; $('stop').disabled=true; $('connect').disabled=false;
+  $('vision').disabled=false;
+  $('status').textContent=reason;
+  await fetch(`/stop?reason=${code}`,{method:'POST'}).catch(()=>{});
+  if ($('history').open) void loadHistory();
+}
+$('stop').onclick=()=>stop();
+function setTalkControls() {
+  $('talk').disabled=!watching || talkPending;
+  $('message').disabled=$('send').disabled=!watching || talkPending || !!recording;
+  $('talk').textContent=recording ? 'Send voice message' : 'Talk to Pal';
+}
+function addLine(speaker, text) {
+  const item=document.createElement('li');
+  item.textContent=speaker+' · '+text;
+  $('lines').prepend(item);
+}
+function stopPlaying() {
+  if (playing) { try { playing.stop(); } catch {} playing=null; }
+}
+async function playReply(audio, run) {
+  const data=Uint8Array.from(atob(audio), c=>c.charCodeAt(0));
+  const decoded=await audioContext.decodeAudioData(data.buffer);
+  if(!watching || generation!==run)return;
+  stopPlaying();
+  const source=audioContext.createBufferSource();
+  playing=source;
+  source.buffer=decoded;
+  source.connect(audioContext.destination);
+  source.onended=()=>{if(playing===source)playing=null;};
+  source.start();
+}
+async function askPal(body, type, run) {
+  talkPending=true;
+  setTalkControls();
+  stopPlaying();
+  $('talk-status').textContent='Pal is thinking…';
+  try {
+    const response=await fetch('/talk',{method:'POST',headers:{'Content-Type':type},body,
+      signal:AbortSignal.any([trialAbort.signal,AbortSignal.timeout(35000)])});
+    const reply=await response.json();
+    if(!watching || generation!==run)return;
+    if(!response.ok)throw new Error(reply.error||'Pal couldn’t answer.');
+    addLine('You',reply.transcript);
+    addLine('Pal',reply.text);
+    $('talk-status').textContent=reply.voiceError||'';
+    if(reply.audio)await playReply(reply.audio,run);
+  } catch(e) {
+    if(watching && generation===run)$('talk-status').textContent=e.message;
+  } finally {
+    if(generation===run){talkPending=false;setTalkControls();}
+  }
+}
+$('talk-form').onsubmit=event=>{
+  event.preventDefault();
+  const text=$('message').value.trim();
+  if(!text || !watching || talkPending || recording)return;
+  $('message').value='';
+  void askPal(text,'text/plain',generation);
+};
+$('talk').onclick=async()=>{
+  if(recording?.state==='recording'){$('talk').disabled=true;recording.stop();return;}
+  if(!watching || talkPending)return;
+  const run=generation;
+  talkPending=true;
+  setTalkControls();
+  stopPlaying();
+  try {
+    if(typeof MediaRecorder==='undefined')throw new Error('This browser can’t record audio. You can type a message.');
+    const mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:false});
+    if(!watching || generation!==run){mic.getTracks().forEach(track=>track.stop());return;}
+    microphone=mic;
+    const type=['audio/webm;codecs=opus','audio/ogg;codecs=opus','audio/mp4'].find(format=>MediaRecorder.isTypeSupported(format));
+    if(!type)throw new Error('This browser’s microphone format is unavailable. You can type a message.');
+    const recorder=new MediaRecorder(mic,{mimeType:type,audioBitsPerSecond:48000});
+    const chunks=[];
+    recording=recorder;
+    recorder.ondataavailable=event=>{if(event.data.size)chunks.push(event.data);};
+    recorder.onstop=()=>{
+      mic.getTracks().forEach(track=>track.stop());
+      if(generation!==run)return;
+      clearTimeout(recordingTimer);
+      microphone=recording=null;
+      const blob=new Blob(chunks,{type:recorder.mimeType});
+      void askPal(blob,blob.type,run);
+    };
+    recorder.start();
+    recordingTimer=setTimeout(()=>{if(recorder.state==='recording')recorder.stop();},12000);
+    $('talk-status').textContent='Listening… Click Send voice message when you’re done.';
+  } catch(e) {
+    if(generation!==run)return;
+    microphone?.getTracks().forEach(track=>track.stop());
+    microphone=recording=null;
+    $('talk-status').textContent=e.name==='NotAllowedError'?'Microphone access wasn’t granted. You can type a message.':e.message;
+  } finally {
+    if(generation===run){talkPending=false;setTalkControls();}
+  }
+};
+const visionCanvas = document.createElement('canvas');
+const hudCanvas = document.createElement('canvas');
+async function captureImage(canvas, hudStartY = 0) {
+  const captureStarted=performance.now(), video=$('preview');
+  if(!video.videoWidth || !video.videoHeight)throw new Error('The camera has no picture yet.');
+  const width = Math.min(1920, video.videoWidth), height = Math.round(width * video.videoHeight / video.videoWidth);
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  const context = canvas.getContext('2d', {alpha:false});
+  // The Sprite advertises the first row its CPU readers need. Preserve the
+  // full-resolution HUD and its coordinates, and compress empty rows cheaply.
+  const top = Math.floor(height * hudStartY);
+  if (top) context.fillRect(0, 0, width, top);
+  const sourceTop = top * video.videoHeight / height;
+  context.drawImage(video, 0, sourceTop, video.videoWidth, video.videoHeight - sourceTop, 0, top, width, height - top);
+  const image=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.85));
+  if(!image)throw new Error('Unable to capture camera image.');
+  return {image,captureStarted};
+}
+function captureHeaders(captureStarted) {
+  return {
+    'Content-Type': 'image/jpeg',
+    'X-Player-Team': $('team').value,
+    'X-Capture-Id': String(captureStarted),
+    'X-Capture-Age-Ms': String(Math.round(performance.now() - captureStarted))
+  };
+}
+async function pollLocalHud(run, captureMode, initialCapture) {
+  let hudStartY = 0;
+  while(watching && generation===run) {
+    const tick = performance.now();
+    const mode = captureMode.value;
+    try {
+      const snapshot = initialCapture || captureImage(hudCanvas, mode === 'sprite' ? 0 : hudStartY);
+      initialCapture = null;
+      const {image,captureStarted}=await snapshot;
+      if(!watching || generation!==run)break;
+      const response=await fetch('/hud',{method:'POST',headers:{...captureHeaders(captureStarted),'X-Vision-Mode':mode},body:image,signal:AbortSignal.any([trialAbort.signal,AbortSignal.timeout(10000)])});
+      const result=await response.json();
+      if(!watching || generation!==run)break;
+      if(response.ok && result.status==='read') {
+        hudStartY = mode !== 'sprite' && Number.isFinite(result.hudStartY) && result.hudStartY > 0 && result.hudStartY < 1 ? result.hudStartY : 0;
+        $('local').textContent=[result.lifeState, result.health!=null?`Health ${result.health}`:result.barHealth!=null?`Health ~${result.barHealth}%`:null,result.armor!=null?`Armor ${result.armor}%`:null,result.hotZoneMeters!=null?`Hot Zone ${result.hotZoneMeters} m`:null,`Local check ${(result.latencyMs/1000).toFixed(2)}s`].filter(Boolean).join(' · ');
+        if (mode === 'sprite' && ['confirmed_elimination', 'kill_assist'].includes(result.event)) {
+          $('context').textContent=result.event==='kill_assist'?'Latest combat cue · Assist':'Latest combat cue · Kill confirmed';
+        }
+      }
+      else if(result.status==='unavailable')throw new Error('Sprite HUD reader is unavailable.');
+    } catch(e) { if(watching && generation===run)$('local').textContent=e.message || 'Sprite HUD check unavailable.'; }
+    // Pace from capture, so processing and upload use the interval. Never queue
+    // a HUD frame behind an older one when the tunnel or the CPU is slow.
+    const delay = 400 - (performance.now() - tick);
+    if (delay > 0) await new Promise(resolve=>setTimeout(resolve,delay));
+  }
+}
+async function pollReactions(run) {
+  let longPoll = true;
+  let connectionNotice = '';
+  const reconnecting = 'Reaction connection interrupted. Retrying while the camera keeps watching.';
+  while(watching && generation===run) {
+    try {
+      const response=await fetch(longPoll ? '/reaction?wait=1' : '/reaction', {
+        signal:AbortSignal.any([trialAbort.signal,AbortSignal.timeout(longPoll ? 12000 : 5000)])
+      });
+      const headersReceived=performance.now();
+      const result=await response.json();
+      if(!watching || generation!==run)break;
+      if(response.status===401 || response.status===403) {
+        error(new Error(result.error || 'Capture session expired. Reload the page.'));
+        await stop('Capture session ended. Reload the page.', 'error');
+        break;
+      }
+      if(!response.ok)throw new Error('Reaction connection failed.');
+      if(connectionNotice && $('error').textContent===connectionNotice)$('error').textContent='';
+      connectionNotice='';
+      if(result.error)error(new Error(result.error));
+      if(result.audio) {
+        const captureId = result.captureId;
+        const playbackAge = Number.isFinite(captureId) && captureId >= started && captureId <= headersReceived
+          ? () => performance.now() - captureId
+          : () => result.ageMs + performance.now() - headersReceived;
+        const recordPlayback = outcome => {
+          if (!result.trial || !result.historyFrame) return;
+          const query = new URLSearchParams({ trial: result.trial, frame: result.historyFrame, outcome, age: Math.round(playbackAge()) });
+          void fetch(`/playback?${query}`, { method: 'POST', keepalive: true }).catch(() => {});
+        };
+        if (recording || talkPending) recordPlayback('player-speaking');
+        else if (playbackAge() > 12000) recordPlayback('stale-in-browser');
+        else if (playing) recordPlayback('browser-already-playing');
+        else {
+          try {
+            const data=Uint8Array.from(atob(result.audio),c=>c.charCodeAt(0));
+            const decoded=await audioContext.decodeAudioData(data.buffer);
+            if(!watching || generation!==run)break;
+            if (recording || talkPending) recordPlayback('player-speaking');
+            else if (playbackAge() > 12000) recordPlayback('stale-in-browser');
+            else {
+              const source=audioContext.createBufferSource();source.buffer=decoded;source.connect(audioContext.destination);
+              playing=source;source.onended=()=>{if(playing===source)playing=null;};source.start();
+              recordPlayback('played');
+              const line=document.createElement('li');line.textContent=`${result.text} (${seconds(playbackAge())} after capture)`;$('lines').prepend(line);
+            }
+          } catch (e) { recordPlayback('browser-playback-error'); error(e); }
+        }
+      }
+      if(!longPoll)await new Promise(resolve=>setTimeout(resolve,250));
+    } catch {
+      if(!watching || generation!==run)break;
+      longPoll=false;
+      connectionNotice=reconnecting;
+      $('error').textContent=connectionNotice;
+      await new Promise(resolve=>setTimeout(resolve,500));
+    }
+  }
+}
+$('start').onclick=async()=>{
+  audioContext ||= new AudioContext(); await audioContext.resume();
+  watching=true; const run=++generation; started=performance.now(); trialAbort=new AbortController();
+  setTalkControls();
+  const mode=$('vision').value;
+  const captureMode = { value: mode };
+  $('vision').disabled=true;
+  $('start').disabled=true; $('stop').disabled=false; $('connect').disabled=true;
+  $('error').textContent='';
+  timer=setTimeout(()=>stop('Five-minute trial completed. Connect preview to start another trial.', 'time-limit'),trialDurationMs);
+  void pollReactions(run);
+  if (mode === 'sprite') {
+    $('status').textContent='Watching · Sprite HUD checks';
+    $('context').textContent=$('timings').textContent='';
+    void pollLocalHud(run, captureMode);
+    return;
+  }
+  let initialCapture = captureImage(visionCanvas);
+  void pollLocalHud(run, captureMode, initialCapture);
+  let lastFrameReceived=performance.now();
+  while(watching && generation===run && performance.now()-started<trialDurationMs) {
+    try {
+      const {image,captureStarted}=await (initialCapture || captureImage(visionCanvas));
+      initialCapture = null;
+      if(!watching || generation!==run)break;
+      $('status').textContent='Watching · analyzing latest frame';
+      const response=await fetch('/frame',{method:'POST',headers:{...captureHeaders(captureStarted),'X-Vision-Mode':mode,'X-Async-Reaction':'1'},body:image,signal:AbortSignal.any([trialAbort.signal,AbortSignal.timeout(95000)])});
+      const result=await response.json();
+      if(!watching||generation!==run)break;
+      if(!response.ok)throw new Error(result.error||'Frame request failed.');
+      const received=performance.now();
+      $('status').textContent=`Watching · ${result.frames}/30 frames · ${((received-lastFrameReceived)/1000).toFixed(1)}s between analyzed frames · ${result.status}`;
+      lastFrameReceived=received;
+      const hud=result.hud||{};
+      $('context').textContent=[hud.lifeState,hud.insideHotZone===true?'In Hot Zone':null,hud.hotZoneMeters!==null&&hud.hotZoneMeters!==undefined?`Hot Zone ${hud.hotZoneMeters} m`:null].filter(Boolean).join(' · ');
+      $('timings').textContent=Object.entries(result.timings||{}).map(([stage,ms])=>`${stage.replace('Ms','')} ${(ms/1000).toFixed(1)}s`).join(' · ');
+      if(result.frames>=30) {
+        captureMode.value = 'sprite';
+        $('status').textContent = 'Watching · Sprite HUD checks · Gemini comparison complete';
+        $('context').textContent = $('timings').textContent = '';
+        break;
+      }
+    } catch(e) { if(watching&&generation===run){error(e);await stop('Paused after an error. See the message below.', 'error');} break; }
+  }
+};
+window.addEventListener('pagehide',()=>{
+  watching=false;
+  generation++;
+  clearTimeout(timer);
+  clearTimeout(recordingTimer);
+  trialAbort?.abort();
+  if(recording?.state==='recording')recording.stop();
+  for(const source of [stream,microphone])source?.getTracks().forEach(track=>track.stop());
+  navigator.sendBeacon('/stop?reason=page-closed');
+});
+</script></html>
