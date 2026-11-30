@@ -2,7 +2,7 @@
 
 Pal is a voice-first Discord friend built for Fly.io Hacksgiving. The bot and its persistent memory live on a Fly Sprite, and a scoped OpenRouter Sprites connector powers speech recognition, dialogue, web lookup, and voice synthesis.
 
-[Watch the 19-second demo](demo/discord-pal-demo.mp4). Two scripted prompts go through Pal’s live Sprite pipeline to demonstrate spoken replies and recall.
+[Watch the 39-second demo](demo/discord-pal-demo.mp4). Three scripted voice prompts go through Pal’s live Sprite pipeline to demonstrate “Hey Pal” activation, web search with sources, and Unhinged dialogue.
 
 ## Discord voice friend
 
